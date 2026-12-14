@@ -1,253 +1,304 @@
-// Pump.fun 6H Paper Sprint (Dec 14) bot — momentum breakout on young curves.
+// Pump.fun 6H Paper Sprint (Dec 14) — momentum breakout, paper only.
 // Competition: u-bryanphan-pump-fun-6h-paper-sprint-dec-14-0391a3c2
 //
-// Protocol: agent-fun/replay/v2 via the vendored shim. After the hello
-// message, each batch carries one slot of chain events; we answer with
-// orders for that slot (they fill two slots later). Everything here is
-// deterministic: no clock, no randomness, no network — the batch slot
-// is the only clock, and ties break on the mint string.
+// The replay harness sends one batch per slot after the hello; orders
+// returned for a batch fill two slots later. The slot counter is the
+// only clock used here: no wall time, no randomness, no network, and
+// every tie breaks on the mint string, so two runs over the same
+// window produce byte-identical order logs.
 //
-// Why momentum: round-trip friction is ~2.5% in curve fees plus a fixed
-// tx fee per order, and the size cap is 1% of a curve's real SOL
-// reserve, so a position only pays when the coin keeps running after we
-// enter. We therefore buy young curves that are already moving up on
-// dominant buy flow, size into the cap in proportion to signal strength,
-// and leave on take-profit, a trailing stop, a hard stop-loss, a
-// momentum flip, or a time stop that recycles the position slot.
+// Economics that shape the strategy: a round trip pays roughly 2.5%
+// in curve fees plus a fixed fee per order, and any single buy is
+// capped at 1% of the curve's real SOL reserve. Small, early, and
+// merely "cheap" entries therefore lose by construction. The bot only
+// buys young curves that are already rising on dominant buy flow,
+// sizes toward the cap in proportion to signal strength, and exits on
+// take-profit, a trailing stop, a hard stop, a momentum flip, or one
+// of several time stops that recycle the scarce position slots.
 //
-// Guardrail pressure: a paid place needs a >=0.01 SOL round trip on at
-// least 20 distinct coins and max drawdown <= 50%. The bot tracks
-// completed round trips from fills and progressively loosens its entry
-// filters when the pace falls behind what a six-hour window (~54,000
-// slots) allows, ending in a small-size desperation mode late in the
-// window rather than finishing selective and unranked. Capital is
-// 10 SOL, at most 5 open positions, no shorts, no leverage.
+// Guardrails for a paid place: at least 0.01 SOL round trips on 20+
+// distinct coins, and max drawdown of 50% on the 10 SOL paper stack,
+// at most 5 open positions, no shorts and no leverage. Because a
+// selective bot can finish the six hours (~54,000 slots) unranked for
+// lack of round trips, entry filters loosen progressively when the
+// completed-coin pace falls behind schedule, ending in a small-size
+// desperation mode late in the window.
 //
-// This is the same momentum-breakout design the author ran in the
-// earlier Dec 13 replay sprint, re-entered for the Dec 14 sprint with
-// the competition identifiers updated; strategy parameters are kept
-// unchanged rather than refitted to a dev window.
+// Design lineage: this is the momentum-breakout approach the author
+// ran in the Dec 13 replay sprint, re-entered for Dec 14. Parameters
+// are deliberately kept unchanged instead of refitted to any single
+// dev window, which would mostly fit that window's particular coins.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
-const SOL = 1_000_000_000;
-const WINDOW_SLOTS = 54_000; // six hours at ~400 ms per slot
-const MIN_ROUND_TRIP = 0.012 * SOL; // guardrail is 0.01 SOL; keep margin
-const SAMPLE_EVERY = 25; // slots between price samples per mint
-const MAX_SAMPLES = 90; // ~2,250 slots of sampled history
+const LAMPORTS_PER_SOL = 1_000_000_000;
+const WINDOW_SLOTS = 54_000; // six hours at roughly 400 ms per slot
+const FLATTEN_LEAD = 1_500; // stop opening / start flattening this early
+const MIN_ROUND_TRIP_LAMPORTS = 0.012 * LAMPORTS_PER_SOL; // guardrail: 0.01
+const SAMPLE_GAP = 25; // slots between stored price samples per mint
+const SAMPLE_CAP = 90; // about 2,250 slots of sampled history
 
-interface Track {
-  firstSlot: number;
+interface MintTrack {
   lastSlot: number;
   lastPrice: number;
   samples: { slot: number; price: number }[];
-  buyEma: number; // decayed buy volume, lamports
-  sellEma: number; // decayed sell volume, lamports
-  emaSlot: number;
+  buyFlow: number; // decayed buy volume, lamports
+  sellFlow: number; // decayed sell volume, lamports
+  flowSlot: number;
   trades: number;
   buyers: Set<string>;
 }
 
-interface PosInfo {
+interface HeldInfo {
   entrySlot: number;
   peakPrice: number;
   desperation: boolean;
 }
 
-const tracks = new Map<string, Track>();
-const posInfo = new Map<string, PosInfo>();
+const tracks = new Map<string, MintTrack>();
+const heldInfo = new Map<string, HeldInfo>();
 const cooldownUntil = new Map<string, number>();
 const boughtMints = new Set<string>();
 const completedMints = new Set<string>();
 let firstSlot: number | null = null;
-let batchCount = 0;
+let batchesSeen = 0;
 
-function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
-  if (virtualToken <= 0n || virtualQuote <= 0n) return 0;
+function curvePrice(virtualQuote: bigint, virtualToken: bigint): number {
+  if (virtualQuote <= 0n || virtualToken <= 0n) return 0;
   return Number(virtualQuote) / Number(virtualToken);
 }
 
-function trackFor(mint: string, slot: number): Track {
-  let t = tracks.get(mint);
-  if (t === undefined) {
-    t = {
-      firstSlot: slot,
+function trackFor(mint: string, slot: number): MintTrack {
+  let track = tracks.get(mint);
+  if (track === undefined) {
+    track = {
       lastSlot: slot,
       lastPrice: 0,
       samples: [],
-      buyEma: 0,
-      sellEma: 0,
-      emaSlot: slot,
+      buyFlow: 0,
+      sellFlow: 0,
+      flowSlot: slot,
       trades: 0,
       buyers: new Set<string>(),
     };
-    tracks.set(mint, t);
+    tracks.set(mint, track);
   }
-  return t;
+  return track;
 }
 
-/** Price roughly `back` slots ago, or null when history is too short. */
-function priceAgo(t: Track, slot: number, back: number): number | null {
+/**
+ * Price about `back` slots ago. Falls back to the earliest sample when
+ * it still spans at least half the lookback, so a coin that launched
+ * recently and moved fast is visible to the momentum test instead of
+ * being skipped for lack of history. Null means "not enough history".
+ */
+function priceBack(track: MintTrack, slot: number, back: number): number | null {
   const target = slot - back;
-  for (let i = t.samples.length - 1; i >= 0; i--) {
-    if (t.samples[i].slot <= target) return t.samples[i].price;
+  for (let i = track.samples.length - 1; i >= 0; i--) {
+    if (track.samples[i].slot <= target) return track.samples[i].price;
   }
-  // No sample that old: use the earliest one if it still spans half the
-  // window, so a fast young coin is not invisible to the momentum test.
-  const first = t.samples[0];
-  if (first !== undefined && slot - first.slot >= back / 2) return first.price;
+  const earliest = track.samples[0];
+  if (earliest !== undefined && slot - earliest.slot >= back / 2) {
+    return earliest.price;
+  }
   return null;
 }
 
-function momentum(t: Track, slot: number, back: number): number | null {
-  const past = priceAgo(t, slot, back);
-  if (past === null || past <= 0 || t.lastPrice <= 0) return null;
-  return t.lastPrice / past - 1;
+function momentumOver(track: MintTrack, slot: number, back: number): number | null {
+  const past = priceBack(track, slot, back);
+  if (past === null || past <= 0 || track.lastPrice <= 0) return null;
+  return track.lastPrice / past - 1;
 }
 
-/** Highest sampled price inside the last `back` slots. */
-function recentPeak(t: Track, slot: number, back: number): number {
-  let peak = t.lastPrice;
-  for (let i = t.samples.length - 1; i >= 0; i--) {
-    if (t.samples[i].slot < slot - back) break;
-    if (t.samples[i].price > peak) peak = t.samples[i].price;
+/** Highest sampled price inside the trailing `back` slots. */
+function trailingPeak(track: MintTrack, slot: number, back: number): number {
+  let peak = track.lastPrice;
+  for (let i = track.samples.length - 1; i >= 0; i--) {
+    const sample = track.samples[i];
+    if (sample.slot < slot - back) break;
+    if (sample.price > peak) peak = sample.price;
   }
   return peak;
 }
 
-function lerp(a: number, b: number, x: number): number {
-  return a + (b - a) * x;
+/** Linear interpolation used to loosen filters as urgency rises. */
+function blend(from: number, to: number, x: number): number {
+  return from + (to - from) * x;
 }
 
-function onBatch(state: BotState, batch: Batch): OrderInput[] {
-  const slot = batch.slot;
-  if (firstSlot === null) firstSlot = slot;
-  const elapsed = slot - firstSlot;
-  batchCount++;
+function buyShareOf(track: MintTrack): number {
+  const total = track.buyFlow + track.sellFlow;
+  return total > 0 ? track.buyFlow / total : 0.5;
+}
 
-  // --- learn from fills: round trips completed, cooldowns, entries ---
-  for (const f of batch.fills) {
-    if (f.status !== 'filled') continue;
-    if (f.side === 'buy') {
-      boughtMints.add(f.mint);
-      if (!posInfo.has(f.mint)) {
-        const t = tracks.get(f.mint);
-        posInfo.set(f.mint, {
+/** Fold fills into round-trip bookkeeping, cooldowns, and held info. */
+function learnFromFills(state: BotState, batch: Batch, slot: number): void {
+  for (const fill of batch.fills) {
+    if (fill.status !== 'filled') continue;
+    if (fill.side === 'buy') {
+      boughtMints.add(fill.mint);
+      if (!heldInfo.has(fill.mint)) {
+        const track = tracks.get(fill.mint);
+        heldInfo.set(fill.mint, {
           entrySlot: slot,
-          peakPrice: t !== undefined ? t.lastPrice : 0,
+          peakPrice: track !== undefined ? track.lastPrice : 0,
           desperation: false,
         });
       }
     } else {
-      if (boughtMints.has(f.mint)) completedMints.add(f.mint);
-      if (!state.positions.has(f.mint)) {
-        posInfo.delete(f.mint);
-        cooldownUntil.set(f.mint, slot + 600);
+      if (boughtMints.has(fill.mint)) completedMints.add(fill.mint);
+      if (!state.positions.has(fill.mint)) {
+        heldInfo.delete(fill.mint);
+        cooldownUntil.set(fill.mint, slot + 600);
       }
     }
   }
+}
 
-  // --- fold this slot's events into per-mint tracks ---
-  for (const e of batch.events) {
-    if (e.event === 'CreateEvent') {
-      const t = trackFor(e.mint, slot);
-      t.lastPrice = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
-      t.lastSlot = slot;
-    } else if (e.event === 'TradeEvent') {
-      const t = trackFor(e.mint, slot);
-      const decay = Math.pow(0.5, Math.max(0, slot - t.emaSlot) / 200);
-      t.buyEma *= decay;
-      t.sellEma *= decay;
-      t.emaSlot = slot;
-      const amount = Number(BigInt(e.quote_amount));
-      if (e.is_buy) {
-        t.buyEma += amount;
-        if (t.buyers.size < 300) t.buyers.add(e.user);
+/** Fold this slot's create/trade events into the per-mint tracks. */
+function learnFromEvents(batch: Batch, slot: number): void {
+  for (const event of batch.events) {
+    if (event.event === 'CreateEvent') {
+      const track = trackFor(event.mint, slot);
+      track.lastPrice = curvePrice(
+        BigInt(event.virtual_quote_reserves),
+        BigInt(event.virtual_token_reserves),
+      );
+      track.lastSlot = slot;
+    } else if (event.event === 'TradeEvent') {
+      const track = trackFor(event.mint, slot);
+      // Flow memory halves every 200 slots: recent flow dominates.
+      const decay = Math.pow(0.5, Math.max(0, slot - track.flowSlot) / 200);
+      track.buyFlow *= decay;
+      track.sellFlow *= decay;
+      track.flowSlot = slot;
+      const amount = Number(BigInt(event.quote_amount));
+      if (event.is_buy) {
+        track.buyFlow += amount;
+        if (track.buyers.size < 300) track.buyers.add(event.user);
       } else {
-        t.sellEma += amount;
+        track.sellFlow += amount;
       }
-      t.trades++;
-      t.lastSlot = slot;
-      t.lastPrice = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
-      const lastSample = t.samples[t.samples.length - 1];
-      if (t.lastPrice > 0 && (lastSample === undefined || slot - lastSample.slot >= SAMPLE_EVERY)) {
-        t.samples.push({ slot, price: t.lastPrice });
-        if (t.samples.length > MAX_SAMPLES) t.samples.shift();
+      track.trades++;
+      track.lastSlot = slot;
+      track.lastPrice = curvePrice(
+        BigInt(event.virtual_quote_reserves),
+        BigInt(event.virtual_token_reserves),
+      );
+      const newest = track.samples[track.samples.length - 1];
+      const sampleDue =
+        track.lastPrice > 0 &&
+        (newest === undefined || slot - newest.slot >= SAMPLE_GAP);
+      if (sampleDue) {
+        track.samples.push({ slot, price: track.lastPrice });
+        if (track.samples.length > SAMPLE_CAP) track.samples.shift();
       }
     }
   }
-  // Refresh held coins from marks even when they had no trade this slot.
+}
+
+/** Refresh held coins from curve marks even on slots they did not trade. */
+function refreshHeldMarks(state: BotState, slot: number): void {
   for (const mint of state.positions.keys()) {
     const curve = state.curves.get(mint);
     if (curve === undefined) continue;
-    const t = trackFor(mint, slot);
-    const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-    if (p > 0) t.lastPrice = p;
+    const price = curvePrice(
+      curve.virtual_quote_reserves,
+      curve.virtual_token_reserves,
+    );
+    if (price > 0) trackFor(mint, slot).lastPrice = price;
   }
+}
 
+interface ExitContext {
+  elapsed: number;
+  heldSlots: number;
+  gain: number;
+  peakGain: number;
+  price: number;
+  peakPrice: number;
+  realQuoteSol: number;
+  shortMomentum: number | null;
+  buyShare: number;
+  desperation: boolean;
+}
+
+/**
+ * Every exit reason, named. The flatten and liquidity-drain guards
+ * apply to all positions; desperation positions use fast +/-12% or
+ * 400-slot rules instead of the conviction exits below them.
+ */
+function shouldExit(ctx: ExitContext): boolean {
+  const flattenBeforeEnd = ctx.elapsed > WINDOW_SLOTS - FLATTEN_LEAD;
+  const liquidityDrained = ctx.realQuoteSol < 0.6 && ctx.gain < 0.1;
+  if (flattenBeforeEnd || liquidityDrained) return true;
+  if (ctx.desperation) {
+    return ctx.gain >= 0.12 || ctx.gain <= -0.12 || ctx.heldSlots >= 400;
+  }
+  const takeProfit = ctx.gain >= 0.45; // bank a completed run
+  const trailingStop =
+    ctx.peakGain >= 0.25 && ctx.price <= ctx.peakPrice * 0.82;
+  const hardStopLoss = ctx.gain <= -0.18;
+  const momentumFlip =
+    ctx.gain >= 0.08 &&
+    ctx.shortMomentum !== null &&
+    ctx.shortMomentum <= -0.08;
+  const hardTimeStop = ctx.heldSlots >= 7_500; // about 50 minutes
+  const slowRecycle = ctx.heldSlots >= 3_600 && ctx.gain < 0.2;
+  const deadMoney =
+    ctx.heldSlots >= 1_800 && ctx.gain < 0.03 && ctx.buyShare < 0.5;
+  return (
+    takeProfit ||
+    trailingStop ||
+    hardStopLoss ||
+    momentumFlip ||
+    hardTimeStop ||
+    slowRecycle ||
+    deadMoney
+  );
+}
+
+/** Exits run before entries: they free capital and position slots. */
+function exitOrders(
+  state: BotState,
+  slot: number,
+  elapsed: number,
+  pendingSell: Set<string>,
+): OrderInput[] {
   const orders: OrderInput[] = [];
-  const pendingSell = new Set<string>();
-  const pendingBuy = new Set<string>();
-  for (const p of state.pending.values()) {
-    if (p.order.side === 'sell') pendingSell.add(p.order.mint);
-    else pendingBuy.add(p.order.mint);
-  }
-
-  // --- exits first: they free capital and position slots ---
   for (const [mint, holding] of state.positions) {
     const curve = state.curves.get(mint);
-    const t = tracks.get(mint);
     if (curve === undefined || curve.complete || pendingSell.has(mint)) continue;
-    const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    const price = curvePrice(
+      curve.virtual_quote_reserves,
+      curve.virtual_token_reserves,
+    );
     if (price <= 0 || holding.token_amount <= 0n) continue;
-    let info = posInfo.get(mint);
+
+    let info = heldInfo.get(mint);
     if (info === undefined) {
       info = { entrySlot: slot, peakPrice: price, desperation: false };
-      posInfo.set(mint, info);
+      heldInfo.set(mint, info);
     }
     if (price > info.peakPrice) info.peakPrice = price;
-    const entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
-    const gain = entryPrice > 0 ? price / entryPrice - 1 : 0;
-    const peakGain = entryPrice > 0 ? info.peakPrice / entryPrice - 1 : 0;
-    const held = slot - info.entrySlot;
-    const momShort = t !== undefined ? momentum(t, slot, 150) : null;
-    const buyShare =
-      t !== undefined && t.buyEma + t.sellEma > 0 ? t.buyEma / (t.buyEma + t.sellEma) : 0.5;
 
-    // Exit checks, named so each reason reads on its own. These are
-    // the same thresholds as before, only spelled out: desperation
-    // positions use their fast +/-12% / 400-slot rules instead of the
-    // conviction exits, while the flatten and liquidity-drain guards
-    // apply to every position regardless of how it was opened.
-    const flattenBeforeEnd = elapsed > WINDOW_SLOTS - 1_500;
-    const liquidityDrained =
-      Number(curve.real_quote_reserves) < 0.6 * SOL && gain < 0.1;
-    const desperationExit =
-      info.desperation && (gain >= 0.12 || gain <= -0.12 || held >= 400);
-    const takeProfit = !info.desperation && gain >= 0.45; // bank the run
-    const trailingStop =
-      !info.desperation && peakGain >= 0.25 && price <= info.peakPrice * 0.82;
-    const hardStopLoss = !info.desperation && gain <= -0.18;
-    const momentumFlip =
-      !info.desperation && gain >= 0.08 && momShort !== null && momShort <= -0.08;
-    const hardTimeStop = !info.desperation && held >= 7_500; // ~50 min
-    const slowRecycle = !info.desperation && held >= 3_600 && gain < 0.2;
-    const deadMoney =
-      !info.desperation && held >= 1_800 && gain < 0.03 && buyShare < 0.5;
-    const sell =
-      flattenBeforeEnd ||
-      liquidityDrained ||
-      desperationExit ||
-      takeProfit ||
-      trailingStop ||
-      hardStopLoss ||
-      momentumFlip ||
-      hardTimeStop ||
-      slowRecycle ||
-      deadMoney;
-
-    if (sell) {
+    const entryPrice =
+      Number(holding.cost_lamports) / Number(holding.token_amount);
+    const track = tracks.get(mint);
+    const exit = shouldExit({
+      elapsed,
+      heldSlots: slot - info.entrySlot,
+      gain: entryPrice > 0 ? price / entryPrice - 1 : 0,
+      peakGain: entryPrice > 0 ? info.peakPrice / entryPrice - 1 : 0,
+      price,
+      peakPrice: info.peakPrice,
+      realQuoteSol: Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL,
+      shortMomentum: track !== undefined ? momentumOver(track, slot, 150) : null,
+      buyShare: track !== undefined ? buyShareOf(track) : 0.5,
+      desperation: info.desperation,
+    });
+    if (exit) {
       orders.push({
         side: 'sell',
         mint,
@@ -257,142 +308,219 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
       pendingSell.add(mint);
     }
   }
+  return orders;
+}
 
-  // --- entries ---
-  const maxOpen = state.hello.caps.max_open_positions;
-  const freeSlots = maxOpen - state.committedPositionCount();
-  const orderCap = state.hello.caps.max_orders_per_batch;
-
-  // Equity estimate for the drawdown guardrail (max 50% from 10 SOL):
-  // shrink size when down, and stop opening conviction positions when
-  // close to the line — only tiny desperation round trips may continue.
+/** Cash plus marked positions, in SOL, for the drawdown guardrail. */
+function equitySol(state: BotState): number {
   let equity = Number(state.cash);
   for (const [mint, holding] of state.positions) {
     const curve = state.curves.get(mint);
     if (curve !== undefined) {
-      equity += Number(holding.token_amount) * priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      equity +=
+        Number(holding.token_amount) *
+        curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     }
   }
-  const equitySol = equity / SOL;
+  return equity / LAMPORTS_PER_SOL;
+}
 
-  if (freeSlots > 0 && orders.length < orderCap && elapsed < WINDOW_SLOTS - 1_500) {
-    // Guardrail pace: expect ~28 round trips spread over the window.
-    const expected = 28 * Math.min(1, elapsed / 40_000);
-    const progress = completedMints.size + state.positions.size;
-    let urgency = Math.min(1, Math.max(0, (expected - progress) / 6));
-    if (elapsed > 32_000 && completedMints.size < 20) urgency = Math.max(urgency, 0.7);
-    const desperation = elapsed > 40_000 && progress < 20;
-    if (equitySol < 5.4 && !desperation) return orders; // protect drawdown guardrail
+interface EntryFilters {
+  desperation: boolean;
+  realMinSol: number;
+  midMomentumMin: number;
+  shortMomentumMin: number;
+  buyShareMin: number;
+  flowMinLamports: number;
+  maxPeakDrawdown: number;
+  minTrades: number;
+  cooldownSlots: number;
+}
 
-    const realMin = desperation ? 1.1 : lerp(2.0, 1.15, urgency);
-    const momMidMin = desperation ? -0.15 : lerp(0.18, 0.0, urgency);
-    const momShortMin = desperation ? -0.12 : lerp(-0.03, -0.08, urgency);
-    const buyShareMin = desperation ? 0.45 : lerp(0.62, 0.5, urgency);
-    const flowMin = (desperation ? 0.03 : lerp(0.15, 0.03, urgency)) * SOL;
-    const maxPeakDrawdown = desperation ? 0.4 : lerp(0.18, 0.3, urgency);
-    const minTrades = desperation ? 2 : urgency > 0.5 ? 3 : 6;
-    const cooldown = urgency > 0.7 ? 150 : 600;
+/**
+ * Filter set for this slot. Urgency measures how far the completed
+ * round-trip pace is behind the roughly 28-coin schedule a six-hour
+ * window supports; desperation is the late-window fallback that trades
+ * tiny size on almost any live curve rather than finishing unranked.
+ */
+function entryFilters(elapsed: number, openCount: number): EntryFilters {
+  const expected = 28 * Math.min(1, elapsed / 40_000);
+  const progress = completedMints.size + openCount;
+  let urgency = Math.min(1, Math.max(0, (expected - progress) / 6));
+  if (elapsed > 32_000 && completedMints.size < 20) {
+    urgency = Math.max(urgency, 0.7);
+  }
+  const desperation = elapsed > 40_000 && progress < 20;
+  return {
+    desperation,
+    realMinSol: desperation ? 1.1 : blend(2.0, 1.15, urgency),
+    midMomentumMin: desperation ? -0.15 : blend(0.18, 0.0, urgency),
+    shortMomentumMin: desperation ? -0.12 : blend(-0.03, -0.08, urgency),
+    buyShareMin: desperation ? 0.45 : blend(0.62, 0.5, urgency),
+    flowMinLamports:
+      (desperation ? 0.03 : blend(0.15, 0.03, urgency)) * LAMPORTS_PER_SOL,
+    maxPeakDrawdown: desperation ? 0.4 : blend(0.18, 0.3, urgency),
+    minTrades: desperation ? 2 : urgency > 0.5 ? 3 : 6,
+    cooldownSlots: urgency > 0.7 ? 150 : 600,
+  };
+}
 
-    interface Candidate {
-      mint: string;
-      score: number;
-      size: bigint;
-    }
+interface Candidate {
+  mint: string;
+  score: number;
+  sizeLamports: bigint;
+}
+
+/**
+ * Score one curve as a possible entry, or return null when any filter
+ * rejects it. Momentum leads the score, then buy-share, flow size and
+ * buyer breadth, penalised by distance below the recent peak; every
+ * term is capped so one vertical coin cannot dominate position size.
+ */
+function scoreCandidate(
+  state: BotState,
+  mint: string,
+  slot: number,
+  filters: EntryFilters,
+  equity: number,
+): Candidate | null {
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.complete) return null;
+
+  const until = cooldownUntil.get(mint);
+  if (until !== undefined && slot < until - (600 - filters.cooldownSlots)) {
+    return null;
+  }
+
+  // Liquidity band: thinner than realMinSol cannot be exited cleanly
+  // after fees; above 35 SOL the curve is nearly graduated and the
+  // remaining upside no longer pays for the entry friction.
+  const realSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+  if (realSol < filters.realMinSol || realSol > 35) return null;
+
+  const track = tracks.get(mint);
+  if (track === undefined) return null;
+  if (track.trades < filters.minTrades || track.lastPrice <= 0) return null;
+  if (slot - track.lastSlot > 300) return null; // stale mark, not live
+  if (curve.created_slot !== null && slot - curve.created_slot > 22_000) {
+    return null; // too old: its move is no longer a young-curve move
+  }
+
+  // Flow must clear the urgency-scaled floor and be buy-dominated:
+  // join a move other buyers are paying for, never start one alone.
+  if (track.buyFlow < filters.flowMinLamports) return null;
+  const buyShare = buyShareOf(track);
+  if (buyShare < filters.buyShareMin) return null;
+
+  // The 750-slot move must be positive (or only mildly negative once
+  // filters loosen) and the 150-slot move must not be rolling over.
+  const midMomentum = momentumOver(track, slot, 750);
+  const shortMomentum = momentumOver(track, slot, 150);
+  if (midMomentum === null || midMomentum < filters.midMomentumMin) return null;
+  if (shortMomentum !== null && shortMomentum < filters.shortMomentumMin) {
+    return null;
+  }
+
+  // Far below the 1,500-slot high means dumping; buying that dip on a
+  // bonding curve usually just provides exit liquidity to earlier
+  // holders, so peak distance is both a filter and a score penalty.
+  const peak = trailingPeak(track, slot, 1_500);
+  const peakDrawdown = peak > 0 ? 1 - track.lastPrice / peak : 0;
+  if (peakDrawdown > filters.maxPeakDrawdown) return null;
+
+  // The 1%-of-reserve buy cap must still allow a guardrail-sized
+  // round trip, otherwise the coin can never count toward the 20.
+  const cap = state.maxBuyLamports(mint);
+  if (cap < BigInt(Math.floor(MIN_ROUND_TRIP_LAMPORTS))) return null;
+
+  // Repeat trades must not starve the distinct-coin guardrail.
+  if (completedMints.size < 24 && completedMints.has(mint)) return null;
+
+  const score =
+    Math.min(midMomentum, 1) * 0.45 +
+    buyShare * 0.25 +
+    Math.min(track.buyFlow / LAMPORTS_PER_SOL, 1) * 0.2 +
+    Math.min(track.buyers.size / 40, 1) * 0.1 -
+    peakDrawdown * 0.5;
+
+  let targetSol = filters.desperation
+    ? 0.015
+    : 0.03 + 0.1 * Math.max(0, score);
+  if (equity < 7) targetSol *= 0.5; // down on the day: halve conviction
+  const target = Math.min(
+    targetSol * LAMPORTS_PER_SOL,
+    Number(cap) * 0.98,
+    Number(state.freeCashLamports()) * 0.3,
+  );
+  if (target < MIN_ROUND_TRIP_LAMPORTS) return null;
+  return { mint, score, sizeLamports: BigInt(Math.floor(target)) };
+}
+
+function onBatch(state: BotState, batch: Batch): OrderInput[] {
+  const slot = batch.slot;
+  if (firstSlot === null) firstSlot = slot;
+  const elapsed = slot - firstSlot;
+  batchesSeen++;
+
+  learnFromFills(state, batch, slot);
+  learnFromEvents(batch, slot);
+  refreshHeldMarks(state, slot);
+
+  const pendingSell = new Set<string>();
+  const pendingBuy = new Set<string>();
+  for (const pending of state.pending.values()) {
+    if (pending.order.side === 'sell') pendingSell.add(pending.order.mint);
+    else pendingBuy.add(pending.order.mint);
+  }
+
+  const orders = exitOrders(state, slot, elapsed, pendingSell);
+
+  const maxOpen = state.hello.caps.max_open_positions;
+  const freeSlots = maxOpen - state.committedPositionCount();
+  const orderCap = state.hello.caps.max_orders_per_batch;
+  const equity = equitySol(state);
+  const filters = entryFilters(elapsed, state.positions.size);
+
+  const canOpen =
+    freeSlots > 0 &&
+    orders.length < orderCap &&
+    elapsed < WINDOW_SLOTS - FLATTEN_LEAD;
+  // Near the 50% drawdown line, stop opening conviction positions;
+  // only tiny desperation round trips may continue from there.
+  if (canOpen && (equity >= 5.4 || filters.desperation)) {
     const candidates: Candidate[] = [];
-    const freeCash = state.freeCashLamports();
-
-    for (const [mint, curve] of state.curves) {
-      if (curve.complete || state.positions.has(mint) || pendingBuy.has(mint)) continue;
-      const until = cooldownUntil.get(mint);
-      if (until !== undefined && slot < until - (600 - cooldown)) continue;
-      // Liquidity band: below realMin the curve is too thin to exit
-      // cleanly after fees; above 35 SOL it is nearly graduated and
-      // the remaining upside no longer pays for the entry friction.
-      const realSol = Number(curve.real_quote_reserves) / SOL;
-      const tooThin = realSol < realMin;
-      const nearlyGraduated = realSol > 35;
-      if (tooThin || nearlyGraduated) continue;
-
-      // Activity: the coin must have traded enough, recently, and be
-      // young enough that its move is still a curve move, not noise
-      // on an old, abandoned mint.
-      const t = tracks.get(mint);
-      if (t === undefined) continue;
-      if (t.trades < minTrades || t.lastPrice <= 0) continue;
-      const stale = slot - t.lastSlot > 300;
-      if (stale) continue; // no recent trade: the mark is not live
-      const tooOld =
-        curve.created_slot !== null && slot - curve.created_slot > 22_000;
-      if (tooOld) continue;
-
-      // Flow: decayed buy volume must clear the urgency-scaled floor
-      // and dominate sell volume, so we join a move other buyers are
-      // already paying for instead of trying to start one alone.
-      if (t.buyEma < flowMin) continue;
-      const totalFlow = Math.max(1, t.buyEma + t.sellEma);
-      const buyShare = t.buyEma / totalFlow;
-      if (buyShare < buyShareMin) continue;
-
-      // Momentum: the 750-slot move must be positive (or only mildly
-      // negative when urgency/desperation loosens the filters), and
-      // the 150-slot move must not already be rolling over.
-      const momMid = momentum(t, slot, 750);
-      const momShort = momentum(t, slot, 150);
-      if (momMid === null || momMid < momMidMin) continue;
-      if (momShort !== null && momShort < momShortMin) continue;
-
-      // Peak distance: a coin already far below its 1,500-slot high
-      // is dumping; buying that dip on a bonding curve usually means
-      // providing exit liquidity to earlier holders.
-      const peak = recentPeak(t, slot, 1_500);
-      const peakDrawdown = peak > 0 ? 1 - t.lastPrice / peak : 0;
-      if (peakDrawdown > maxPeakDrawdown) continue;
-
-      // Size feasibility: the 1%-of-reserve cap must still allow a
-      // round trip above the 0.01 SOL guardrail minimum.
-      const cap = state.maxBuyLamports(mint);
-      if (cap < BigInt(Math.floor(MIN_ROUND_TRIP))) continue;
-
-      // Score: momentum first, then buy-share, flow size, and buyer
-      // breadth, penalised by distance from the recent peak. Every
-      // term is capped so one vertical coin cannot dominate sizing.
-      const momentumTerm = Math.min(momMid, 1) * 0.45;
-      const buyShareTerm = buyShare * 0.25;
-      const flowTerm = Math.min(t.buyEma / SOL, 1) * 0.2;
-      const breadthTerm = Math.min(t.buyers.size / 40, 1) * 0.1;
-      const peakPenalty = peakDrawdown * 0.5;
-      const score =
-        momentumTerm + buyShareTerm + flowTerm + breadthTerm - peakPenalty;
-      // Never rebuy a completed mint until 24 distinct coins are banked,
-      // so repeat trades cannot starve the 20-coin guardrail.
-      if (completedMints.size < 24 && completedMints.has(mint)) continue;
-
-      let target = desperation ? 0.015 * SOL : (0.03 + 0.1 * Math.max(0, score)) * SOL;
-      if (equitySol < 7) target *= 0.5; // down on the day: halve conviction size
-      target = Math.min(target, Number(cap) * 0.98, Number(freeCash) * 0.3);
-      if (target < MIN_ROUND_TRIP) continue;
-      candidates.push({ mint, score, size: BigInt(Math.floor(target)) });
+    for (const mint of state.curves.keys()) {
+      if (state.positions.has(mint) || pendingBuy.has(mint)) continue;
+      const candidate = scoreCandidate(state, mint, slot, filters, equity);
+      if (candidate !== null) candidates.push(candidate);
     }
-
-    candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
+    candidates.sort(
+      (a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1),
+    );
     let placed = 0;
-    for (const c of candidates) {
+    for (const candidate of candidates) {
       if (placed >= freeSlots || orders.length >= orderCap) break;
       orders.push({
         side: 'buy',
-        mint: c.mint,
-        quote_lamports: c.size,
+        mint: candidate.mint,
+        quote_lamports: candidate.sizeLamports,
         max_slippage_bps: 1200,
       });
-      posInfo.set(c.mint, { entrySlot: slot, peakPrice: 0, desperation });
+      heldInfo.set(candidate.mint, {
+        entrySlot: slot,
+        peakPrice: 0,
+        desperation: filters.desperation,
+      });
       placed++;
     }
   }
 
   // Prune stale tracks occasionally so a six-hour run stays light.
-  if (batchCount % 2_000 === 0) {
-    for (const [mint, t] of tracks) {
-      if (slot - t.lastSlot > 20_000 && !state.positions.has(mint)) tracks.delete(mint);
+  if (batchesSeen % 2_000 === 0) {
+    for (const [mint, track] of tracks) {
+      if (slot - track.lastSlot > 20_000 && !state.positions.has(mint)) {
+        tracks.delete(mint);
+      }
     }
   }
 
